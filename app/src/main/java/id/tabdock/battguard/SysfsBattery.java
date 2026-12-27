@@ -6,15 +6,23 @@ import android.content.IntentFilter;
 import android.os.BatteryManager;
 
 import java.io.BufferedReader;
+import java.io.BufferedWriter;
 import java.io.File;
 import java.io.FileReader;
 import java.io.InputStreamReader;
+import java.io.OutputStreamWriter;
 
 public class SysfsBattery {
 
     public static final String BASE = "/sys/class/power_supply/battery/";
     public static final String SLATE_MODE_PATH = BASE + "batt_slate_mode";
     public static final String SHARED_STATE_PATH = "/data/local/tmp/battguard_state.json";
+
+    private static final Object SU_LOCK = new Object();
+    private static Process suProcess;
+    private static BufferedWriter suIn;
+    private static BufferedReader suOut;
+    private static volatile boolean rootGranted = false;
 
     public static class Info {
         public int capacity = -1;
@@ -55,31 +63,75 @@ public class SysfsBattery {
         }
     }
 
-    public static String runSu(String cmd) {
-        Process p = null;
-        try {
-            p = Runtime.getRuntime().exec(new String[]{"su", "-c", cmd});
-            BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()));
-            StringBuilder sb = new StringBuilder();
-            String line;
-            while ((line = br.readLine()) != null) {
-                if (sb.length() > 0) sb.append('\n');
-                sb.append(line);
+    private static boolean ensureSuSession() {
+        if (suProcess != null && suIn != null && suOut != null) {
+            try {
+                suProcess.exitValue();
+                // Process exited, clean up
+                closeSuSession();
+            } catch (IllegalThreadStateException alive) {
+                return true;
             }
-            p.waitFor();
-            return sb.toString().trim();
+        }
+        try {
+            suProcess = Runtime.getRuntime().exec("su");
+            suIn = new BufferedWriter(new OutputStreamWriter(suProcess.getOutputStream()));
+            suOut = new BufferedReader(new InputStreamReader(suProcess.getInputStream()));
+            return true;
         } catch (Exception e) {
-            return null;
-        } finally {
-            if (p != null) {
-                try { p.destroy(); } catch (Exception ignored) {}
+            closeSuSession();
+            return false;
+        }
+    }
+
+    private static void closeSuSession() {
+        try { if (suIn != null) suIn.close(); } catch (Exception ignored) {}
+        try { if (suOut != null) suOut.close(); } catch (Exception ignored) {}
+        try { if (suProcess != null) suProcess.destroy(); } catch (Exception ignored) {}
+        suIn = null;
+        suOut = null;
+        suProcess = null;
+    }
+
+    /**
+     * Runs a command inside a single persistent `su` session so Magisk only
+     * grants/toasts superuser once instead of on every poll interval.
+     */
+    public static String runSu(String cmd) {
+        synchronized (SU_LOCK) {
+            if (!ensureSuSession()) return null;
+            String marker = "__BG_END_" + System.nanoTime() + "__";
+            try {
+                suIn.write(cmd);
+                suIn.write("\necho " + marker + "\n");
+                suIn.flush();
+
+                StringBuilder sb = new StringBuilder();
+                String line;
+                while ((line = suOut.readLine()) != null) {
+                    if (line.equals(marker)) {
+                        rootGranted = true;
+                        return sb.toString().trim();
+                    }
+                    if (sb.length() > 0) sb.append('\n');
+                    sb.append(line);
+                }
+                // EOF reached -> shell died
+                closeSuSession();
+                return null;
+            } catch (Exception e) {
+                closeSuSession();
+                return null;
             }
         }
     }
 
     public static boolean checkRoot() {
+        if (rootGranted && suProcess != null) return true;
         String out = runSu("id");
-        return out != null && out.contains("uid=0");
+        boolean ok = out != null && out.contains("uid=0");
+        rootGranted = ok;
+        return ok;
     }
 
     public static boolean setSlateMode(boolean stopCharging) {
@@ -113,7 +165,7 @@ public class SysfsBattery {
             }
         }
 
-        // Read Samsung SM-P355 sysfs directly (fallback to su if needed)
+        // Read Samsung SM-P355 sysfs directly (fallback to persistent su if needed)
         String capStr = readFile(BASE + "capacity");
         if (capStr != null) info.capacity = parseIntSafe(capStr, info.capacity);
 
@@ -148,6 +200,8 @@ public class SysfsBattery {
                     else if (line.startsWith("temp=")) tempStr = line.substring(5);
                 }
             }
+        } else {
+            info.rootAvailable = rootGranted;
         }
 
         info.online = parseIntSafe(onlineStr, 0);
