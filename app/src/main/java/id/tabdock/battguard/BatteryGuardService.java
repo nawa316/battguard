@@ -8,10 +8,9 @@ import android.content.IntentFilter;
 import android.os.IBinder;
 
 /**
- * Zero-polling, event-driven Charge Guard listener.
- * Uses no wakelocks, no timers, no polling threads.
- * Returns START_STICKY only while charging, hw_cutoff_active, or charging_cycle_active;
- * immediately stops itself with START_NOT_STICKY when unplugged (0% CPU & battery).
+ * Passive, zero-polling, anti-crash Charge Guard listener (v2.77 pattern).
+ * Registers ACTION_BATTERY_CHANGED + USB_STATE once when !registered and returns START_NOT_STICKY.
+ * NEVER calls BatteryPolicy.onBatteryChanged() from onStartCommand() to avoid recursive startService loops.
  */
 public class BatteryGuardService extends Service {
 
@@ -47,26 +46,10 @@ public class BatteryGuardService extends Service {
                 IntentFilter f = new IntentFilter();
                 f.addAction(Intent.ACTION_BATTERY_CHANGED);
                 f.addAction(ACTION_USB_STATE);
-                Intent sticky = registerReceiver(receiver, f);
+                registerReceiver(receiver, f);
                 registered = true;
-                if (sticky != null) {
-                    BatteryPolicy.onBatteryChanged(this, sticky);
-                }
             } catch (Throwable ignored) {}
-        } else {
-            Intent sticky = BatteryPolicy.readStickyBatteryIntent(this);
-            if (sticky != null) {
-                BatteryPolicy.onBatteryChanged(this, sticky);
-            }
         }
-
-        BatteryPolicy.Snapshot snap = BatteryPolicy.readSnapshot(this, null);
-        if (snap.isCharging
-                || BatteryPolicy.isHwCutoffActive(this)
-                || BatteryPolicy.isChargingCycleActive(this)) {
-            return START_STICKY;
-        }
-        stopSelf();
         return START_NOT_STICKY;
     }
 

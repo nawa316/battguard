@@ -38,7 +38,6 @@ public class MainActivity extends Activity {
     private TextView tvMetricsGrid;
     private TextView tvStatsBody;
     private TextView btnLimitToggle;
-    private TextView btnResumeLimitToggle;
     private TextView btnHwCutToggle;
     private TextView btnResumeCharge;
     private TextView tvLimitNote;
@@ -204,18 +203,9 @@ public class MainActivity extends Activity {
             int next = BatteryPolicy.cycleChargeLimit(this);
             updatePolicyButtons();
             renderSnapshot(BatteryPolicy.readSnapshot(this, null));
-            Toast.makeText(this, next > 0 ? ("Batas Atas (Stop Cas): >= " + next + "%") : "Batas Cas dimatikan", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, next > 0 ? ("Batas Cas (Stop Otomatis): >= " + next + "%") : "Batas Cas dimatikan", Toast.LENGTH_SHORT).show();
         });
         limitCard.addView(btnLimitToggle, marginTop(dp(12)));
-
-        btnResumeLimitToggle = makeActionButton("", "#1E293B");
-        btnResumeLimitToggle.setOnClickListener(v -> {
-            int next = BatteryPolicy.cycleChargeResumeLimit(this);
-            updatePolicyButtons();
-            renderSnapshot(BatteryPolicy.readSnapshot(this, null));
-            Toast.makeText(this, "Batas Bawah (Mulai Cas): <= " + next + "%", Toast.LENGTH_SHORT).show();
-        });
-        limitCard.addView(btnResumeLimitToggle, marginTop(dp(8)));
 
         btnHwCutToggle = makeActionButton("", "#1E293B");
         btnHwCutToggle.setOnClickListener(v -> {
@@ -255,16 +245,14 @@ public class MainActivity extends Activity {
 
     private void updatePolicyButtons() {
         int limit = BatteryPolicy.getChargeLimit(this);
-        int resumeLimit = BatteryPolicy.getChargeResumeLimit(this);
         boolean hasRoot = BatteryPolicy.isRootBinaryPresent();
         boolean hwCutOn = BatteryPolicy.isHwCutoffEnabled(this) && hasRoot;
         boolean hwCutNow = BatteryPolicy.isHwCutoffActive(this);
 
         if (tvLimitNote != null) {
             if (hasRoot && hwCutOn) {
-                tvLimitNote.setText("Root aktif (0% polling): memutus IC max77849 saat >= " + limit
-                        + "%, lanjut cas otomatis saat <= " + resumeLimit
-                        + "%, dan kembali normal saat kabel dicabut.\nStatus IC: "
+                tvLimitNote.setText("Root aktif (0% polling, batas atas saja): memutus IC max77849 saat >= " + limit
+                        + "%, dan langsung kembali normal saat charger dicabut.\nStatus IC: "
                         + (hwCutNow ? "DIPUTUS (batt_slate_mode=1)" : "Normal (batt_slate_mode=0)"));
             } else if (hasRoot) {
                 tvLimitNote.setText("Mode Pengingat saja (IC fisik tidak diputus). Aktifkan Pemutus Fisik di bawah untuk memutus cas otomatis via Root.");
@@ -275,15 +263,9 @@ public class MainActivity extends Activity {
 
         if (btnLimitToggle != null) {
             btnLimitToggle.setText(limit > 0
-                    ? ("Batas Atas (Stop Cas): >= " + limit + "%  (Tap ubah)")
-                    : "Batas Atas (Stop Cas): MATI  (Tap aktifkan)");
+                    ? ("Batas Cas (Stop Otomatis): >= " + limit + "%  (Tap ubah)")
+                    : "Batas Cas (Stop Otomatis): MATI  (Tap aktifkan)");
             ((GradientDrawable) btnLimitToggle.getBackground()).setColor(Color.parseColor(limit > 0 ? "#854D0E" : "#1E293B"));
-        }
-
-        if (btnResumeLimitToggle != null) {
-            btnResumeLimitToggle.setVisibility(limit > 0 ? View.VISIBLE : View.GONE);
-            btnResumeLimitToggle.setText("Batas Bawah (Mulai Cas): <= " + resumeLimit + "%  (Tap ubah)");
-            ((GradientDrawable) btnResumeLimitToggle.getBackground()).setColor(Color.parseColor("#1E3A5F"));
         }
 
         if (btnHwCutToggle != null) {
@@ -299,7 +281,7 @@ public class MainActivity extends Activity {
             btnResumeCharge.setVisibility(showBtn ? View.VISIBLE : View.GONE);
             btnResumeCharge.setText(hwCutNow
                     ? "Lanjut Cas Sekarang (Reset IC Cutoff)"
-                    : "Aktifkan IC Cas (Tap saat colok charger)");
+                    : "Aktifkan IC Cas (Tap saat colok charger AC)");
         }
     }
 
