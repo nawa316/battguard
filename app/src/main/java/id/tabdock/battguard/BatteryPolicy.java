@@ -23,10 +23,12 @@ import java.io.FileReader;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
 import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
- * Simplified upper-limit-only, 0%-polling, event-driven hardware IC charger cutoff controller
- * (modeled after ipod-launcher v2.77, verified on SM-P355 max77849-charger via batt_slate_mode).
+ * Event-driven, 0%-polling hardware IC charger cutoff controller with automatic 2% Top-up
+ * (modeled after ipod-launcher v2.78, verified on SM-P355 max77849-charger via batt_slate_mode).
  */
 public final class BatteryPolicy {
 
@@ -50,6 +52,18 @@ public final class BatteryPolicy {
     private static final String SHARED_STATE_PATH = "/data/local/tmp/battguard_state.json";
     private static final String CHANNEL_ALERT_ID = "battguard_alerts";
     private static final int NOTIF_CHARGE_LIMIT_ID = 42080;
+    public static final int TOPUP_DROP_PCT = 2;
+
+    private static volatile boolean sGuardRunning = false;
+    private static final ExecutorService ROOT_EXEC = Executors.newSingleThreadExecutor();
+
+    public static void setGuardRunning(boolean running) {
+        sGuardRunning = running;
+    }
+
+    public static boolean isGuardRunning() {
+        return sGuardRunning;
+    }
 
     private static final Object SU_LOCK = new Object();
     private static Process suProcess;
@@ -287,17 +301,17 @@ public final class BatteryPolicy {
 
     private static void writeSlateModeAsync(final boolean cutCharging) {
         if (!isRootBinaryPresent()) return;
-        new Thread(() -> runRootCommand("echo " + (cutCharging ? "1" : "0") + " > " + SLATE_MODE_PATH),
-                "bg-slate").start();
+        ROOT_EXEC.execute(() -> runRootCommand("echo " + (cutCharging ? "1" : "0") + " > " + SLATE_MODE_PATH));
     }
 
     private static void exportSharedStateAsync(final Context ctx, final Snapshot s, final boolean cutoffActive) {
         if (s == null || s.level < 0 || !isRootBinaryPresent()) return;
         final int upper = getChargeLimit(ctx);
+        final int topUp = upper > 0 ? Math.max(20, upper - TOPUP_DROP_PCT) : 0;
         final boolean autoEnabled = upper > 0 && isHwCutoffEnabled(ctx);
         final String label;
         if (cutoffActive) {
-            label = "IC Diputus (Limit " + upper + "%)";
+            label = "IC Diputus (Jaga " + topUp + "%-" + upper + "%)";
         } else if (s.isFull) {
             label = "Penuh (100%)";
         } else if (s.isCharging) {
@@ -306,12 +320,11 @@ public final class BatteryPolicy {
             label = "Baterai";
         }
         final String json = String.format(Locale.US,
-                "{\"capacity\":%d,\"plugged\":%b,\"slateMode\":%d,\"tempC\":%.1f,\"voltageMv\":%d,\"currentMa\":%d,\"autoEnabled\":%b,\"upper\":%d,\"lower\":0,\"stateLabel\":\"%s\",\"ts\":%d}",
+                "{\"capacity\":%d,\"plugged\":%b,\"slateMode\":%d,\"tempC\":%.1f,\"voltageMv\":%d,\"currentMa\":%d,\"autoEnabled\":%b,\"upper\":%d,\"lower\":%d,\"stateLabel\":\"%s\",\"ts\":%d}",
                 s.level, s.isCharging || cutoffActive, cutoffActive ? 1 : 0,
                 s.tempC, s.voltageMv, s.currentMa == Integer.MIN_VALUE ? 0 : s.currentMa,
-                autoEnabled, upper, label.replace("\"", "'"), System.currentTimeMillis());
-        new Thread(() -> runRootCommand("printf '%s' '" + json.replace("'", "") + "' > " + SHARED_STATE_PATH + " && chmod 644 " + SHARED_STATE_PATH),
-                "bg-export").start();
+                autoEnabled, upper, topUp, label.replace("\"", "'"), System.currentTimeMillis());
+        ROOT_EXEC.execute(() -> runRootCommand("printf '%s' '" + json.replace("'", "") + "' > " + SHARED_STATE_PATH + " && chmod 644 " + SHARED_STATE_PATH));
     }
 
     public static String plugLabel(int plugged) {
@@ -422,8 +435,9 @@ public final class BatteryPolicy {
 
         if (ed != null) ed.apply();
 
-        // Upper-limit-only Charge Guard: stop charging automatically when level >= stopLimit
+        // Upper-limit Charge Guard with automatic 2% Top-up (e.g., stop at 80%, top-up at <= 78%)
         int stopLimit = getChargeLimit(ctx);
+        int topUpLimit = Math.max(20, stopLimit - TOPUP_DROP_PCT);
         boolean hwEnabled = isHwCutoffEnabled(ctx) && isRootBinaryPresent();
         boolean hwActive = isHwCutoffActive(ctx);
         boolean fired = bp.getBoolean(KEY_ALERT_FIRED, false);
@@ -438,15 +452,25 @@ public final class BatteryPolicy {
         if (s.isCharging && s.level >= stopLimit) {
             if (hwEnabled && (!s.slateModeActive || !hwActive)) {
                 pauseHardwareCharging(ctx);
+                startGuardService(ctx);
             }
             if (!fired) {
                 bp.edit().putBoolean(KEY_ALERT_FIRED, true).apply();
-                postChargeLimitAlert(ctx, s.level, stopLimit, s.voltageMv, hwEnabled);
+                postChargeLimitAlert(ctx, s.level, stopLimit, topUpLimit, s.voltageMv, hwEnabled);
             }
             if (!hwEnabled) {
                 stopGuardService(ctx);
             }
-        } else if (!s.isCharging && !hwActive) {
+        } else if (hwActive) {
+            // Automatic 2% Top-up while charger stays plugged in
+            if (s.level <= topUpLimit) {
+                resumeHardwareCharging(ctx);
+                startGuardService(ctx);
+            } else {
+                exportSharedStateAsync(ctx, s, true);
+                startGuardService(ctx);
+            }
+        } else if (!s.isCharging) {
             if (fired) {
                 bp.edit().putBoolean(KEY_ALERT_FIRED, false).apply();
             }
@@ -454,7 +478,8 @@ public final class BatteryPolicy {
             exportSharedStateAsync(ctx, s, false);
             stopGuardService(ctx);
         } else {
-            exportSharedStateAsync(ctx, s, hwActive);
+            exportSharedStateAsync(ctx, s, false);
+            startGuardService(ctx);
         }
     }
 
@@ -498,12 +523,14 @@ public final class BatteryPolicy {
     }
 
     public static void startGuardService(Context ctx) {
+        if (sGuardRunning) return;
         try {
             ctx.getApplicationContext().startService(new Intent(ctx.getApplicationContext(), BatteryGuardService.class));
         } catch (Throwable ignored) {}
     }
 
     public static void stopGuardService(Context ctx) {
+        if (!sGuardRunning) return;
         try {
             ctx.getApplicationContext().stopService(new Intent(ctx.getApplicationContext(), BatteryGuardService.class));
         } catch (Throwable ignored) {}
@@ -532,7 +559,7 @@ public final class BatteryPolicy {
                 .apply();
     }
 
-    private static void postChargeLimitAlert(Context ctx, int level, int stopLimit, int voltageMv, boolean hwCut) {
+    private static void postChargeLimitAlert(Context ctx, int level, int stopLimit, int topUpLimit, int voltageMv, boolean hwCut) {
         try {
             NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm == null) return;
@@ -547,10 +574,10 @@ public final class BatteryPolicy {
             PendingIntent pi = PendingIntent.getActivity(ctx, 80, open, flags);
 
             String title = hwCut
-                    ? ("Cas Diputus di " + level + "% (IC Cutoff)")
+                    ? ("Batas " + stopLimit + "% Dijaga (IC Cutoff)")
                     : ("Batas Cas " + stopLimit + "% Tercapai!");
             String text = hwCut
-                    ? ("IC max77849 diputus otomatis di " + level + "% (" + voltageMv + " mV). Cabut charger untuk kembali normal.")
+                    ? ("IC max77849 diputus di " + level + "% (" + voltageMv + " mV). Top-up otomatis jika turun ke <= " + topUpLimit + "%.")
                     : ("Baterai " + level + "% (" + voltageMv + " mV). Cabut charger untuk menjaga kesehatan baterai.");
 
             Uri sound = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);

@@ -8,9 +8,11 @@ import android.content.IntentFilter;
 import android.os.IBinder;
 
 /**
- * Passive, zero-polling, anti-crash Charge Guard listener (v2.77 pattern).
- * Registers ACTION_BATTERY_CHANGED + USB_STATE once when !registered and returns START_NOT_STICKY.
- * NEVER calls BatteryPolicy.onBatteryChanged() from onStartCommand() to avoid recursive startService loops.
+ * Zero-polling, event-driven, anti-crash Charge Guard listener (v2.78 pattern).
+ * - Uses volatile sGuardRunning flag in BatteryPolicy to prevent redundant startService/stopService calls.
+ * - NEVER calls BatteryPolicy.onBatteryChanged() from onStartCommand().
+ * - Returns START_STICKY only while charging or while IC cutoff is active (so auto 2% top-up survives LMK).
+ * - Immediately stops itself with START_NOT_STICKY when unplugged (0% CPU & battery).
  */
 public class BatteryGuardService extends Service {
 
@@ -36,6 +38,12 @@ public class BatteryGuardService extends Service {
     };
 
     @Override
+    public void onCreate() {
+        super.onCreate();
+        BatteryPolicy.setGuardRunning(true);
+    }
+
+    @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (BatteryPolicy.getChargeLimit(this) <= 0) {
             stopSelf();
@@ -50,11 +58,17 @@ public class BatteryGuardService extends Service {
                 registered = true;
             } catch (Throwable ignored) {}
         }
+        BatteryPolicy.Snapshot snap = BatteryPolicy.readSnapshot(this, null);
+        if (snap.isCharging || BatteryPolicy.isHwCutoffActive(this)) {
+            return START_STICKY;
+        }
+        stopSelf();
         return START_NOT_STICKY;
     }
 
     @Override
     public void onDestroy() {
+        BatteryPolicy.setGuardRunning(false);
         if (registered) {
             try { unregisterReceiver(receiver); } catch (Throwable ignored) {}
             registered = false;

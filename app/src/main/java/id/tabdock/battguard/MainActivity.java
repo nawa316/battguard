@@ -251,8 +251,10 @@ public class MainActivity extends Activity {
 
         if (tvLimitNote != null) {
             if (hasRoot && hwCutOn) {
-                tvLimitNote.setText("Root aktif (0% polling, batas atas saja): memutus IC max77849 saat >= " + limit
-                        + "%, dan langsung kembali normal saat charger dicabut.\nStatus IC: "
+                int topUp = limit > 0 ? Math.max(20, limit - BatteryPolicy.TOPUP_DROP_PCT) : 0;
+                tvLimitNote.setText("Root aktif (0% polling, Sistem Top-up Otomatis 2%): memutus IC max77849 saat >= " + limit
+                        + "%, top-up otomatis jika turun <= " + topUp
+                        + "%, dan langsung normal saat charger dicabut.\nStatus IC: "
                         + (hwCutNow ? "DIPUTUS (batt_slate_mode=1)" : "Normal (batt_slate_mode=0)"));
             } else if (hasRoot) {
                 tvLimitNote.setText("Mode Pengingat saja (IC fisik tidak diputus). Aktifkan Pemutus Fisik di bawah untuk memutus cas otomatis via Root.");
