@@ -155,8 +155,14 @@ public final class BatteryPolicy {
     }
 
     public static boolean isHwCutoffActive(Context ctx) {
-        if (!batPrefs(ctx).getBoolean(KEY_HW_CUTOFF_ACTIVE, false)) {
+        SharedPreferences bp = batPrefs(ctx);
+        if (!bp.getBoolean(KEY_HW_CUTOFF_ACTIVE, false)) {
             return false;
+        }
+        long cutAge = SystemClock.elapsedRealtime() - bp.getLong(KEY_HW_CUTOFF_TS, 0L);
+        if (cutAge < 2500L) {
+            // Avoid race while async root write sets batt_slate_mode=1
+            return true;
         }
         Integer slate = readSysfsInt(SLATE_MODE_PATH);
         if (slate != null) return slate == 1;
@@ -281,7 +287,7 @@ public final class BatteryPolicy {
         cancelChargeAlert(ctx);
         Integer cur = readSysfsInt(SLATE_MODE_PATH);
         if (cur == null || cur != 0) {
-            writeSlateModeAsync(false);
+            writeSlateModeAsync(ctx, false);
         }
         exportSharedStateAsync(ctx, readSnapshot(ctx, null), false);
         notifyStateChanged(ctx);
@@ -296,7 +302,7 @@ public final class BatteryPolicy {
                 .apply();
         Integer cur = readSysfsInt(SLATE_MODE_PATH);
         if (cur == null || cur != 1) {
-            writeSlateModeAsync(true);
+            writeSlateModeAsync(ctx, true);
         }
         exportSharedStateAsync(ctx, readSnapshot(ctx, null), true);
         notifyStateChanged(ctx);
@@ -318,13 +324,25 @@ public final class BatteryPolicy {
         final Context app = ctx.getApplicationContext();
         SharedPreferences bp = batPrefs(app);
         if (!bp.getBoolean(KEY_HW_CUTOFF_ACTIVE, false)) return;
+
+        // Ignore synthetic USB_STATE connected=false caused by batt_slate_mode=1 cutting VBUS!
+        long cutAge = SystemClock.elapsedRealtime() - bp.getLong(KEY_HW_CUTOFF_TS, 0L);
+        long curIrq = readMuicIrqCount();
+        long savedIrq = bp.getLong(KEY_CUTOFF_MUIC_IRQ, -1L);
+        if (cutAge < 8000L) {
+            return;
+        }
+        if (curIrq >= 0L && savedIrq >= 0L && curIrq <= savedIrq) {
+            // Physical cable is still attached (muic-vbvolt IRQ did not increment)
+            return;
+        }
+
         Snapshot s = readSnapshot(app, null);
-        long irq = readMuicIrqCount();
         bp.edit()
                 .putBoolean(KEY_HW_CUTOFF_ACTIVE, false)
                 .putBoolean(KEY_ALERT_FIRED, false)
                 .putBoolean(KEY_WAS_CHARGING, false)
-                .putLong(KEY_UNPLUG_MUIC_IRQ, irq)
+                .putLong(KEY_UNPLUG_MUIC_IRQ, curIrq)
                 .putLong(KEY_UNPLUG_ELAPSED, SystemClock.elapsedRealtime())
                 .putLong(KEY_UNPLUG_WALL, System.currentTimeMillis())
                 .putInt(KEY_UNPLUG_LEVEL, s.level >= 0 ? s.level : 100)
@@ -407,9 +425,13 @@ public final class BatteryPolicy {
         }
     }
 
-    private static void writeSlateModeAsync(final boolean cutCharging) {
+    private static void writeSlateModeAsync(final Context ctx, final boolean cutCharging) {
         if (!isRootBinaryPresent()) return;
-        ROOT_EXEC.execute(() -> runRootCommand("echo " + (cutCharging ? "1" : "0") + " > " + SLATE_MODE_PATH));
+        final Context app = ctx.getApplicationContext();
+        ROOT_EXEC.execute(() -> {
+            runRootCommand("echo " + (cutCharging ? "1" : "0") + " > " + SLATE_MODE_PATH);
+            notifyStateChanged(app);
+        });
     }
 
     private static void exportSharedStateAsync(final Context ctx, final Snapshot s, final boolean cutoffActive) {
@@ -616,23 +638,34 @@ public final class BatteryPolicy {
     public static void onPowerDisconnected(Context ctx) {
         SharedPreferences bp = batPrefs(ctx);
         Snapshot s = readSnapshot(ctx, null);
-        // Ignore synthetic ACTION_POWER_DISCONNECTED sent by sec-battery within 8s of batt_slate_mode=1
-        boolean hwActive = isHwCutoffActive(ctx);
+        // Ignore synthetic ACTION_POWER_DISCONNECTED sent by sec-battery when batt_slate_mode=1 cuts VBUS.
+        boolean hwPrefActive = bp.getBoolean(KEY_HW_CUTOFF_ACTIVE, false);
         long cutAge = SystemClock.elapsedRealtime() - bp.getLong(KEY_HW_CUTOFF_TS, 0L);
+        long curIrq = readMuicIrqCount();
+        long savedIrq = bp.getLong(KEY_CUTOFF_MUIC_IRQ, -1L);
         int stopLimit = getChargeLimit(ctx);
-        if (hwActive && stopLimit > 0 && cutAge < 8000L) {
-            return;
+        if (hwPrefActive && stopLimit > 0) {
+            if (cutAge < 8000L) {
+                return;
+            }
+            if (curIrq >= 0L && savedIrq >= 0L && curIrq <= savedIrq) {
+                // Physical cable is still attached (muic-vbvolt IRQ did not fire)
+                return;
+            }
         }
         bp.edit()
                 .putBoolean(KEY_HW_CUTOFF_ACTIVE, false)
                 .putBoolean(KEY_WAS_CHARGING, false)
+                .putLong(KEY_UNPLUG_MUIC_IRQ, curIrq)
                 .putLong(KEY_UNPLUG_ELAPSED, SystemClock.elapsedRealtime())
                 .putLong(KEY_UNPLUG_WALL, System.currentTimeMillis())
                 .putInt(KEY_UNPLUG_LEVEL, s.level >= 0 ? s.level : 100)
                 .putBoolean(KEY_ALERT_FIRED, false)
                 .apply();
         cancelChargeAlert(ctx);
-        stopGuardService(ctx);
+        if (!isKernelSlateActive()) {
+            stopGuardService(ctx);
+        }
         exportSharedStateAsync(ctx, s, false);
         notifyStateChanged(ctx);
     }
