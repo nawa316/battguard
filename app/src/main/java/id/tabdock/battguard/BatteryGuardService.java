@@ -59,7 +59,7 @@ public class BatteryGuardService extends Service {
             } catch (Throwable ignored) {}
         }
         BatteryPolicy.Snapshot snap = BatteryPolicy.readSnapshot(this, null);
-        if (snap.isCharging || BatteryPolicy.isHwCutoffActive(this)) {
+        if (snap.isCharging || BatteryPolicy.isHwCutoffActive(this) || BatteryPolicy.isKernelSlateActive()) {
             return START_STICKY;
         }
         stopSelf();

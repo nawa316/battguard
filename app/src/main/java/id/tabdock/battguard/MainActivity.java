@@ -101,6 +101,7 @@ public class MainActivity extends Activity {
 
         TextView btnRefresh = makeActionButton("\u21BB Refresh", "#1E293B");
         btnRefresh.setOnClickListener(v -> {
+            BatteryPolicy.checkMuicIrqState(this);
             updatePolicyButtons();
             renderSnapshot(BatteryPolicy.readSnapshot(this, null));
         });
@@ -327,11 +328,13 @@ public class MainActivity extends Activity {
                 ? ((s.currentMa > 0 ? "+" : "") + s.currentMa + " mA") : "-";
         String tempStr = String.format(Locale.US, "%.1f \u00B0C", s.tempC);
 
+        long muicIrq = BatteryPolicy.readMuicIrqCount();
         tvMetricsGrid.setText(
                 "Tegangan  : " + voltStr + "\n"
                 + "Arus      : " + currStr + "\n"
                 + "Suhu      : " + tempStr + "   \u2022   Kesehatan: " + healthLabel(s.health) + "\n"
                 + "Sumber    : " + BatteryPolicy.plugLabel(s.plugged) + "   \u2022   slate: " + (s.slateModeActive ? "1" : "0")
+                + (muicIrq >= 0 ? ("   \u2022   MUIC IRQ: " + muicIrq) : "")
         );
 
         long onBatMs = BatteryPolicy.getOnBatteryDurationMs(this);
@@ -380,6 +383,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        BatteryPolicy.checkMuicIrqState(this);
         updatePolicyButtons();
         if (!receiverRegistered) {
             try {

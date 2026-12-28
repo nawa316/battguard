@@ -38,6 +38,8 @@ public final class BatteryPolicy {
     private static final String KEY_HW_CUTOFF_ENABLED = "hw_cutoff_enabled";
     private static final String KEY_HW_CUTOFF_ACTIVE = "hw_cutoff_active";
     private static final String KEY_HW_CUTOFF_TS = "hw_cutoff_ts";
+    private static final String KEY_CUTOFF_MUIC_IRQ = "cutoff_muic_irq";
+    private static final String KEY_UNPLUG_MUIC_IRQ = "unplug_muic_irq";
     private static final String KEY_ALERT_FIRED = "charge_alert_fired";
     private static final String KEY_WAS_CHARGING = "was_charging";
     private static final String KEY_UNPLUG_ELAPSED = "unplug_elapsed_ms";
@@ -171,10 +173,110 @@ public final class BatteryPolicy {
         return limit > 0 && ((charging && level >= limit) || isHwCutoffActive(ctx));
     }
 
+    /**
+     * Reads the hardware MUIC (max77849 muic-vbvolt) VBUS interrupt count from /proc/interrupts
+     * (world-readable, 0% root, 0% CPU). Stable during batt_slate_mode toggles and increments
+     * only on physical AC wall charger or USB cable attach/detach.
+     */
+    public static long readMuicIrqCount() {
+        try (BufferedReader br = new BufferedReader(new FileReader("/proc/interrupts"))) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                if (line.contains("muic-vbvolt")) {
+                    int colon = line.indexOf(':');
+                    if (colon < 0) continue;
+                    String[] parts = line.substring(colon + 1).trim().split("\\s+");
+                    long total = 0L;
+                    boolean foundDigit = false;
+                    for (String p : parts) {
+                        try {
+                            total += Long.parseLong(p);
+                            foundDigit = true;
+                        } catch (NumberFormatException nfe) {
+                            break;
+                        }
+                    }
+                    if (foundDigit) return total;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return -1L;
+    }
+
+    /**
+     * Detects physical AC wall charger or USB attach/detach via max77849 muic-vbvolt IRQ
+     * even when batt_slate_mode=1 masks VBUS from Android's BatteryService.
+     */
+    public static boolean checkMuicIrqState(Context ctx) {
+        long curIrq = readMuicIrqCount();
+        if (curIrq < 0L) return false;
+        SharedPreferences bp = batPrefs(ctx);
+        boolean hwActive = isHwCutoffActive(ctx);
+        long now = SystemClock.elapsedRealtime();
+
+        if (hwActive) {
+            long cutTs = bp.getLong(KEY_HW_CUTOFF_TS, 0L);
+            long savedIrq = bp.getLong(KEY_CUTOFF_MUIC_IRQ, -1L);
+            if (savedIrq < 0L || (now - cutTs) < 2500L) {
+                if (curIrq != savedIrq) {
+                    bp.edit().putLong(KEY_CUTOFF_MUIC_IRQ, curIrq).apply();
+                }
+                return false;
+            }
+            if (curIrq > savedIrq) {
+                // Physical AC wall charger or USB cable was detached!
+                Snapshot s = readSnapshot(ctx, null);
+                bp.edit()
+                        .putBoolean(KEY_HW_CUTOFF_ACTIVE, false)
+                        .putBoolean(KEY_ALERT_FIRED, false)
+                        .putBoolean(KEY_WAS_CHARGING, false)
+                        .putLong(KEY_UNPLUG_MUIC_IRQ, curIrq)
+                        .putLong(KEY_UNPLUG_ELAPSED, now)
+                        .putLong(KEY_UNPLUG_WALL, System.currentTimeMillis())
+                        .putInt(KEY_UNPLUG_LEVEL, s.level >= 0 ? s.level : 100)
+                        .apply();
+                cancelChargeAlert(ctx);
+                exportSharedStateAsync(ctx, s, false);
+                notifyStateChanged(ctx);
+                return true;
+            }
+        } else if (isKernelSlateActive()) {
+            long unplugIrq = bp.getLong(KEY_UNPLUG_MUIC_IRQ, -1L);
+            if (unplugIrq < 0L) {
+                bp.edit().putLong(KEY_UNPLUG_MUIC_IRQ, curIrq).apply();
+                return false;
+            }
+            if (curIrq > unplugIrq) {
+                // Physical AC wall charger or USB cable was re-attached while kernel slate=1!
+                Snapshot s = readSnapshot(ctx, null);
+                int stopLimit = getChargeLimit(ctx);
+                boolean hwEnabled = isHwCutoffEnabled(ctx) && isRootBinaryPresent();
+                if (stopLimit > 0 && hwEnabled && s.level >= stopLimit) {
+                    bp.edit()
+                            .putBoolean(KEY_HW_CUTOFF_ACTIVE, true)
+                            .putLong(KEY_HW_CUTOFF_TS, now)
+                            .putLong(KEY_CUTOFF_MUIC_IRQ, curIrq)
+                            .apply();
+                    startGuardService(ctx);
+                    exportSharedStateAsync(ctx, s, true);
+                    notifyStateChanged(ctx);
+                } else {
+                    bp.edit().putLong(KEY_UNPLUG_MUIC_IRQ, -1L).apply();
+                    resumeHardwareCharging(ctx);
+                    if (stopLimit > 0) startGuardService(ctx);
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
     public static void resumeHardwareCharging(final Context ctx) {
         batPrefs(ctx).edit()
                 .putBoolean(KEY_HW_CUTOFF_ACTIVE, false)
                 .putBoolean(KEY_ALERT_FIRED, false)
+                .putLong(KEY_CUTOFF_MUIC_IRQ, -1L)
+                .putLong(KEY_UNPLUG_MUIC_IRQ, -1L)
                 .apply();
         cancelChargeAlert(ctx);
         Integer cur = readSysfsInt(SLATE_MODE_PATH);
@@ -186,9 +288,11 @@ public final class BatteryPolicy {
     }
 
     private static void pauseHardwareCharging(final Context ctx) {
+        long irq = readMuicIrqCount();
         batPrefs(ctx).edit()
                 .putBoolean(KEY_HW_CUTOFF_ACTIVE, true)
                 .putLong(KEY_HW_CUTOFF_TS, SystemClock.elapsedRealtime())
+                .putLong(KEY_CUTOFF_MUIC_IRQ, irq)
                 .apply();
         Integer cur = readSysfsInt(SLATE_MODE_PATH);
         if (cur == null || cur != 1) {
@@ -215,16 +319,20 @@ public final class BatteryPolicy {
         SharedPreferences bp = batPrefs(app);
         if (!bp.getBoolean(KEY_HW_CUTOFF_ACTIVE, false)) return;
         Snapshot s = readSnapshot(app, null);
+        long irq = readMuicIrqCount();
         bp.edit()
                 .putBoolean(KEY_HW_CUTOFF_ACTIVE, false)
                 .putBoolean(KEY_ALERT_FIRED, false)
                 .putBoolean(KEY_WAS_CHARGING, false)
+                .putLong(KEY_UNPLUG_MUIC_IRQ, irq)
                 .putLong(KEY_UNPLUG_ELAPSED, SystemClock.elapsedRealtime())
                 .putLong(KEY_UNPLUG_WALL, System.currentTimeMillis())
                 .putInt(KEY_UNPLUG_LEVEL, s.level >= 0 ? s.level : 100)
                 .apply();
         cancelChargeAlert(app);
-        stopGuardService(app);
+        if (!isKernelSlateActive()) {
+            stopGuardService(app);
+        }
         exportSharedStateAsync(app, s, false);
         notifyStateChanged(app);
     }
@@ -435,6 +543,9 @@ public final class BatteryPolicy {
 
         if (ed != null) ed.apply();
 
+        // First check hardware max77849 muic-vbvolt IRQ for physical AC/USB unplug or replug
+        checkMuicIrqState(ctx);
+
         // Upper-limit Charge Guard with automatic 2% Top-up (e.g., stop at 80%, top-up at <= 78%)
         int stopLimit = getChargeLimit(ctx);
         int topUpLimit = Math.max(20, stopLimit - TOPUP_DROP_PCT);
@@ -476,7 +587,11 @@ public final class BatteryPolicy {
             }
             cancelChargeAlert(ctx);
             exportSharedStateAsync(ctx, s, false);
-            stopGuardService(ctx);
+            if (isKernelSlateActive()) {
+                startGuardService(ctx);
+            } else {
+                stopGuardService(ctx);
+            }
         } else {
             exportSharedStateAsync(ctx, s, false);
             startGuardService(ctx);
