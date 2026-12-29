@@ -180,33 +180,45 @@ public final class BatteryPolicy {
     }
 
     /**
-     * Reads the hardware MUIC (max77849 muic-vbvolt) VBUS interrupt count from /proc/interrupts
-     * (world-readable, 0% root, 0% CPU). Stable during batt_slate_mode toggles and increments
-     * only on physical AC wall charger or USB cable attach/detach.
+     * Reads the hardware MUIC (max77849 muic-vbvolt) VBUS interrupt count from /proc/interrupts.
+     * Tries direct read first; falls back to the persistent root shell if SELinux blocks
+     * untrusted_app from reading /proc/interrupts (Android 7.1.1 Samsung).
      */
     public static long readMuicIrqCount() {
+        long direct = parseMuicIrqFromFile();
+        if (direct >= 0L) return direct;
+        String out = readRootOutput("grep muic-vbvolt /proc/interrupts");
+        return parseMuicIrqLine(out);
+    }
+
+    private static long parseMuicIrqFromFile() {
         try (BufferedReader br = new BufferedReader(new FileReader("/proc/interrupts"))) {
             String line;
             while ((line = br.readLine()) != null) {
                 if (line.contains("muic-vbvolt")) {
-                    int colon = line.indexOf(':');
-                    if (colon < 0) continue;
-                    String[] parts = line.substring(colon + 1).trim().split("\\s+");
-                    long total = 0L;
-                    boolean foundDigit = false;
-                    for (String p : parts) {
-                        try {
-                            total += Long.parseLong(p);
-                            foundDigit = true;
-                        } catch (NumberFormatException nfe) {
-                            break;
-                        }
-                    }
-                    if (foundDigit) return total;
+                    return parseMuicIrqLine(line);
                 }
             }
         } catch (Throwable ignored) {}
         return -1L;
+    }
+
+    private static long parseMuicIrqLine(String line) {
+        if (line == null || !line.contains("muic-vbvolt")) return -1L;
+        int colon = line.indexOf(':');
+        if (colon < 0) return -1L;
+        String[] parts = line.substring(colon + 1).trim().split("\\s+");
+        long total = 0L;
+        boolean foundDigit = false;
+        for (String p : parts) {
+            try {
+                total += Long.parseLong(p);
+                foundDigit = true;
+            } catch (NumberFormatException nfe) {
+                break;
+            }
+        }
+        return foundDigit ? total : -1L;
     }
 
     /**
@@ -403,26 +415,33 @@ public final class BatteryPolicy {
         suProcess = null;
     }
 
-    public static boolean runRootCommand(String cmd) {
-        if (!isRootBinaryPresent()) return false;
+    public static String readRootOutput(String cmd) {
+        if (!isRootBinaryPresent()) return null;
         synchronized (SU_LOCK) {
-            if (!ensureSuSession()) return false;
+            if (!ensureSuSession()) return null;
             String marker = "__BG_OK_" + System.nanoTime() + "__";
             try {
                 suIn.write(cmd);
                 suIn.write("\necho " + marker + "\n");
                 suIn.flush();
+                StringBuilder sb = new StringBuilder();
                 String line;
                 while ((line = suOut.readLine()) != null) {
-                    if (line.equals(marker)) return true;
+                    if (line.equals(marker)) return sb.toString().trim();
+                    if (sb.length() > 0) sb.append('\n');
+                    sb.append(line);
                 }
                 closeSuSession();
-                return false;
+                return null;
             } catch (Throwable e) {
                 closeSuSession();
-                return false;
+                return null;
             }
         }
+    }
+
+    public static boolean runRootCommand(String cmd) {
+        return readRootOutput(cmd) != null;
     }
 
     private static void writeSlateModeAsync(final Context ctx, final boolean cutCharging) {
@@ -523,6 +542,12 @@ public final class BatteryPolicy {
             String line = br.readLine();
             if (line != null) return Integer.parseInt(line.trim());
         } catch (Throwable ignored) {}
+        String out = readRootOutput("cat " + path + " 2>/dev/null");
+        if (out != null && !out.isEmpty()) {
+            try {
+                return Integer.parseInt(out.trim());
+            } catch (Throwable ignored) {}
+        }
         return null;
     }
 
